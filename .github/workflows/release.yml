@@ -1,0 +1,94 @@
+# Builds the AppImage on GitHub and publishes it as a release.
+# Runs when you push a tag starting with "v" (e.g. v1.0), or manually
+# from the Actions tab ("Run workflow").
+
+name: Build and release AppImage
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create (e.g. v1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CABEXTRACT_VERSION: "1.11"
+  WINE_VERSION: "11.23"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl xz-utils file build-essential
+
+      - name: Build static cabextract (runs on any distro)
+        run: |
+          mkdir -p sources
+          curl -fL -o "sources/cabextract-${CABEXTRACT_VERSION}.tar.gz" \
+            "https://www.cabextract.org.uk/cabextract-${CABEXTRACT_VERSION}.tar.gz"
+          tar -xzf "sources/cabextract-${CABEXTRACT_VERSION}.tar.gz"
+          cd "cabextract-${CABEXTRACT_VERSION}"
+          ./configure LDFLAGS=-static
+          make -j"$(nproc)"
+          file cabextract
+          mkdir -p "$HOME/bin" && cp cabextract "$HOME/bin/"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Build AppImage
+        run: |
+          cabextract --version
+          WINE_VERSION="${WINE_VERSION}" bash build.sh
+          ls -lh e-Sword-x86_64.AppImage
+          sha256sum e-Sword-x86_64.AppImage > e-Sword-x86_64.AppImage.sha256
+
+      - name: Collect license source archives
+        run: |
+          # Wine source for the bundled version (LGPL)
+          curl -fL -o "sources/wine-${WINE_VERSION}.tar.xz" \
+            "https://dl.winehq.org/wine/source/${WINE_VERSION%%.*}.x/wine-${WINE_VERSION}.tar.xz" \
+            || echo "::warning::Could not download Wine source; attach it to the release manually."
+          # winetricks source (LGPL): the exact script that was bundled
+          cp build/downloads/winetricks "sources/winetricks"
+          ls -lh sources
+
+      - name: Pick release tag
+        id: tag
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            echo "name=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: e-Sword AppImage ${{ steps.tag.outputs.name }}
+          body: |
+            Unofficial e-Sword AppImage for Linux (x86_64).
+
+            **Download `e-Sword-x86_64.AppImage`**, make it executable, and run it.
+            On first run it downloads e-Sword (from e-sword.net) and Windows Media
+            Player 11 (from Microsoft) and sets everything up in an `e-Sword-data`
+            folder next to the AppImage. See the README for details.
+
+            Built automatically by GitHub Actions from this repository's source.
+            Bundles Wine ${{ env.WINE_VERSION }}, winetricks, and cabextract
+            ${{ env.CABEXTRACT_VERSION }}. Their source archives are attached below.
+          files: |
+            e-Sword-x86_64.AppImage
+            e-Sword-x86_64.AppImage.sha256
+            sources/*
