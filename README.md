@@ -69,7 +69,7 @@ downloading. (Windows Media Player 11 still needs to be downloaded.)
 ```bash
 git clone https://github.com/ottman006/esword-appimage.git
 cd esword-appimage
-./build.sh
+bash build.sh
 ```
 
 Needs `curl`, `tar`, and `cabextract` on the build machine. The build
