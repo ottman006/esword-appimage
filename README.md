@@ -81,3 +81,4 @@ downloads a portable Wine build, winetricks, and appimagetool.
 - Bundled third-party software: see [`THIRD_PARTY.md`](THIRD_PARTY.md)
 - e-Sword © Rick Meyers, from https://www.e-sword.net. Downloaded at
   setup, never redistributed here.
+  e-Sword® is a registered trademark of Rick Meyers. Used here only to describe compatibility.
