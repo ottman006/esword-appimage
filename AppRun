@@ -1,0 +1,232 @@
+#!/bin/bash
+# e-Sword AppImage launcher
+# First run: builds a Wine prefix next to the AppImage, installs wmp11 via
+# winetricks, downloads (or asks for) the official e-Sword installer, and
+# installs it. Later runs: launches e-Sword directly.
+#
+# Bundled in the AppImage (all redistributable):
+#   wine/            portable Wine build (LGPL)
+#   bin/winetricks   winetricks (LGPL)
+#   bin/cabextract   cabextract (GPL)
+# Nothing from Microsoft or e-Sword is bundled; both are downloaded on the
+# user's machine from their official sources.
+
+ESWORD_VERSION="1520"
+ESWORD_URL="https://www.e-sword.net/files/e-sword_${ESWORD_VERSION}_setup.exe"
+APP_TITLE="e-Sword"
+
+HERE="$(dirname "$(readlink -f "$0")")"
+
+# Keep all data next to the AppImage (or next to AppDir when testing)
+if [ -n "$APPIMAGE" ]; then
+  BASE="$(dirname "$APPIMAGE")"
+else
+  BASE="$(dirname "$HERE")"
+fi
+DATA="$BASE/e-Sword-data"
+LOG="$DATA/setup.log"
+DONE_MARKER="$DATA/.setup-complete"
+PREFIX_MARKER="$DATA/.prefix-ready"
+FAIL_MARKER="$DATA/.setup-failed"
+
+export WINEPREFIX="$DATA/prefix"
+export WINE="$HERE/wine/bin/wine"
+export WINESERVER="$HERE/wine/bin/wineserver"
+export PATH="$HERE/bin:$HERE/wine/bin:$PATH"
+export WINEDEBUG=-all
+# Fixed Windows username so the prefix works on any machine/user
+export USER=esword
+export LOGNAME=esword
+# Stop Wine from adding menu entries and file associations to the host
+export WINEDLLOVERRIDES="winemenubuilder.exe=d"
+# Keep winetricks quiet and self-contained
+export WINETRICKS_GUI=none
+export WINETRICKS_LATEST_VERSION_CHECK=disabled
+
+ESWORD_EXE_WIN='C:\Program Files (x86)\e-Sword\e-Sword.exe'
+ESWORD_EXE_UNIX="$WINEPREFIX/drive_c/Program Files (x86)/e-Sword/e-Sword.exe"
+
+# ---------- dialog helpers (zenity > kdialog > terminal) ----------
+have() { command -v "$1" >/dev/null 2>&1; }
+
+info() {
+  if have zenity; then zenity --info --title="$APP_TITLE" --width=420 --text="$1" 2>/dev/null
+  elif have kdialog; then kdialog --title "$APP_TITLE" --msgbox "$1" 2>/dev/null
+  else echo "$1"; fi
+}
+
+error() {
+  if have zenity; then zenity --error --title="$APP_TITLE" --width=420 --text="$1" 2>/dev/null
+  elif have kdialog; then kdialog --title "$APP_TITLE" --error "$1" 2>/dev/null
+  else echo "ERROR: $1" >&2; fi
+}
+
+ask() {
+  if have zenity; then zenity --question --title="$APP_TITLE" --width=420 --text="$1" 2>/dev/null
+  elif have kdialog; then kdialog --title "$APP_TITLE" --yesno "$1" 2>/dev/null
+  else read -r -p "$1 [y/N] " a; [ "$a" = y ] || [ "$a" = Y ]; fi
+}
+
+pick_file() {
+  if have zenity; then
+    zenity --file-selection --title="Select the e-Sword setup file (e-sword_xxxx_setup.exe)" \
+      --file-filter="e-Sword setup | *.exe" 2>/dev/null
+  elif have kdialog; then
+    kdialog --title "Select the e-Sword setup file" --getopenfilename "$HOME" "*.exe" 2>/dev/null
+  else
+    read -r -p "Path to e-Sword setup .exe: " p; echo "$p"
+  fi
+}
+
+# ---------- first-run setup ----------
+# A real e-Sword installer is a Windows program ("MZ" header) and is tens of MB.
+valid_installer() {
+  local f="$1" size
+  [ -f "$f" ] || return 1
+  [ "$(head -c 2 "$f" 2>/dev/null)" = "MZ" ] || return 1
+  size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+  [ "$size" -gt 10000000 ]
+}
+
+find_installer() {
+  # 1. A setup file sitting next to the AppImage (works offline)
+  local f
+  for f in $(ls -t "$BASE"/e-sword_*_setup.exe 2>/dev/null); do
+    valid_installer "$f" && { echo "$f"; return 0; }
+  done
+
+  # 2. Download from e-sword.net
+  local dl="$DATA/e-sword_${ESWORD_VERSION}_setup.exe"
+  echo "==> Downloading $ESWORD_URL" >>"$LOG"
+  if have curl; then curl -fL --connect-timeout 20 -o "$dl" "$ESWORD_URL" >>"$LOG" 2>&1
+  elif have wget; then wget -T 20 -O "$dl" "$ESWORD_URL" >>"$LOG" 2>&1
+  fi
+  if valid_installer "$dl"; then echo "$dl"; return 0; fi
+  echo "==> Download missing or not a valid installer ($(stat -c %s "$dl" 2>/dev/null || echo 0) bytes)" >>"$LOG"
+  rm -f "$dl"
+
+  # 3. Ask the user
+  return 1
+}
+
+step() {
+  # $1 = progress text, rest = command
+  # Shows the command's latest output line under the step name.
+  local msg="$1"; shift
+  echo "# $msg"
+  echo "==> $msg" >>"$LOG"
+  local line
+  "$@" 2>&1 | tee -a "$LOG" | while IFS= read -r line; do
+    line="$(printf '%s' "$line" | tr -d '\r' | cut -c1-70)"
+    [ -n "$line" ] && echo "# $msg  —  $line"
+  done
+  if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+    echo "$msg" > "$FAIL_MARKER"
+    return 1
+  fi
+}
+
+build_prefix() {
+  step "Creating Windows environment..."        wineboot -u                   || return 1
+  "$WINESERVER" -w
+  step "Installing Windows Media Player 11 (downloads from Microsoft)..." \
+       env XDG_CACHE_HOME="$DATA/cache" winetricks -q wmp11              || return 1
+  step "Setting Windows version to Windows 10..." winetricks -q win10      || return 1
+  step "Isolating from your home folder..."       winetricks -q sandbox    || return 1
+  "$WINESERVER" -w
+  rm -rf "$DATA/cache"
+  touch "$PREFIX_MARKER"
+  echo "# Windows environment ready."
+}
+
+first_run() {
+  if ! mkdir -p "$DATA" 2>/dev/null || [ ! -w "$DATA" ]; then
+    error "Can't write to:\n$BASE\n\nMove the AppImage to a folder you own (on a Linux-formatted drive) and try again."
+    exit 1
+  fi
+
+  rm -f "$FAIL_MARKER"
+
+  if [ -f "$PREFIX_MARKER" ]; then
+    # Windows environment already built on an earlier run: skip to installer
+    echo "==> Prefix already built; resuming at e-Sword installer" >>"$LOG"
+  else
+    # Clean up a half-built prefix from an earlier failed attempt
+    [ -d "$WINEPREFIX" ] && rm -rf "$WINEPREFIX"
+
+    ask "Welcome! This is the first time running e-Sword from this folder.\n\nSetup will:\n • Build a private Windows environment in e-Sword-data/\n • Download Windows Media Player 11 from Microsoft\n • Download and run the official e-Sword installer\n\nThis needs an internet connection and can take 5–15 minutes.\n\nContinue?" || exit 0
+
+    : > "$LOG"
+
+    # Build the prefix with a progress window
+    if have zenity; then
+      build_prefix | zenity --progress --pulsate --auto-close --no-cancel \
+        --title="$APP_TITLE setup" --width=560 --text="Starting..." 2>/dev/null
+    else
+      have kdialog && kdialog --title "$APP_TITLE" --passivepopup "Setting up e-Sword. This can take 5–15 minutes..." 15 2>/dev/null &
+      build_prefix
+    fi
+
+    if [ -f "$FAIL_MARKER" ] || [ ! -f "$PREFIX_MARKER" ]; then
+      error "Setup failed at:\n$(cat "$FAIL_MARKER" 2>/dev/null)\n\nDetails are in:\n$LOG\n\nRun the AppImage again to retry."
+      exit 1
+    fi
+  fi
+
+  # Get the installer
+  local setup_exe pathfile="$DATA/.installer-path"
+  rm -f "$pathfile"
+  if have zenity; then
+    { echo "# Getting the e-Sword installer from e-sword.net..."
+      find_installer > "$pathfile"; } \
+      | zenity --progress --pulsate --auto-close --no-cancel \
+          --title="$APP_TITLE setup" --width=560 --text="Starting..." 2>/dev/null
+  else
+    find_installer > "$pathfile"
+  fi
+  setup_exe="$(cat "$pathfile" 2>/dev/null)"
+  rm -f "$pathfile"
+  if [ -z "$setup_exe" ]; then
+    info "Couldn't download the e-Sword installer automatically.\n\nDownload it from e-sword.net, then select it in the next window."
+    setup_exe="$(pick_file)"
+    valid_installer "$setup_exe" || { error "That file doesn't look like the e-Sword installer.\n\nRun the AppImage again to retry."; exit 1; }
+  fi
+
+  info "The e-Sword installer will open next.\n\nKeep the default settings, and uncheck 'Launch e-Sword' at the end if it's offered."
+  # The sandbox step removes Wine's Z: drive, so the installer can't read
+  # files outside the prefix. Copy it onto C: and run it from there.
+  local inst_unix="$WINEPREFIX/drive_c/e-sword_setup.exe"
+  echo "==> Running installer: $setup_exe (copied to C:\\e-sword_setup.exe)" >>"$LOG"
+  if ! cp "$setup_exe" "$inst_unix"; then
+    error "Couldn't copy the installer into the Windows environment.\n\nDetails are in:\n$LOG"
+    exit 1
+  fi
+  "$WINE" 'C:\e-sword_setup.exe' >>"$LOG" 2>&1
+  "$WINESERVER" -w
+  rm -f "$inst_unix"
+
+  if [ ! -f "$ESWORD_EXE_UNIX" ]; then
+    error "e-Sword doesn't appear to be installed.\n\nRun the AppImage again to retry.\nDetails are in:\n$LOG"
+    exit 1
+  fi
+
+  # Remove a downloaded installer (keep one the user placed themselves)
+  case "$setup_exe" in "$DATA"/*) rm -f "$setup_exe" ;; esac
+
+  touch "$DONE_MARKER"
+  info "Setup complete!\n\nYour Bibles, notes, and settings are stored in:\n$DATA\n\nKeep that folder with the AppImage when you move or back it up."
+}
+
+# ---------- main ----------
+case "$1" in
+  --reset)
+    ask "Delete e-Sword-data and set up again?\n\nThis removes your downloaded Bibles and notes in:\n$DATA" \
+      && rm -rf "$DATA" && info "Reset done. Run the AppImage again to set up."
+    exit 0 ;;
+  --winecfg)
+    exec "$WINE" winecfg ;;
+esac
+
+[ -f "$DONE_MARKER" ] || first_run
+
+exec "$WINE" "$ESWORD_EXE_WIN" "$@"

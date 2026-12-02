@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=e-Sword
+Comment=Bible study software (unofficial Linux AppImage)
+Exec=AppRun
+Icon=esword-appimage
+Categories=Education;
+Terminal=false

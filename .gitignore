@@ -1,0 +1,4 @@
+build/
+*.AppImage
+e-Sword-data/
+e-sword_*_setup.exe
